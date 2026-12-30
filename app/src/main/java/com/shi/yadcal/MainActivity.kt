@@ -1,52 +1,89 @@
 package com.shi.yadcal
 
 import android.Manifest
-import android.app.DatePickerDialog
-import android.app.TimePickerDialog
-import android.content.Intent
 import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.*
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.LocalTime
-import java.time.YearMonth
-import java.time.format.DateTimeFormatter
 
-private fun format(pattern: String) = DateTimeFormatter.ofPattern(pattern)
+val eventColors = listOf(
+    Color(0xFF5C6BC0), Color(0xFFEF5350), Color(0xFFFF9800),
+    Color(0xFF43A047), Color(0xFF00ACC1), Color(0xFFAB47BC)
+)
+
+fun colorOf(e: Event) = eventColors.getOrElse(e.color) { eventColors[0] }
+
+// Android 12+ follows the wallpaper colours; older phones get an indigo palette
+@Composable
+private fun YadTheme(content: @Composable () -> Unit) {
+    val dark = isSystemInDarkTheme()
+    val context = LocalContext.current
+    val colors = when {
+        Build.VERSION.SDK_INT >= 31 ->
+            if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        dark -> darkColorScheme(
+            primary = Color(0xFFBAC3FF), onPrimary = Color(0xFF15267B),
+            primaryContainer = Color(0xFF303F9F), onPrimaryContainer = Color(0xFFDEE0FF)
+        )
+        else -> lightColorScheme(
+            primary = Color(0xFF3949AB), onPrimary = Color.White,
+            primaryContainer = Color(0xFFDEE0FF), onPrimaryContainer = Color(0xFF00105C)
+        )
+    }
+    MaterialTheme(colorScheme = colors, content = content)
+}
 
 class MainActivity : ComponentActivity() {
     private var events by mutableStateOf(listOf<Event>())
+    private var today by mutableStateOf(LocalDate.now())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
         events = Store.load(this)
         events.forEach { schedule(this, it) }
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            YadTheme {
                 Surface(Modifier.fillMaxSize()) {
-                    var day by remember { mutableStateOf(LocalDate.now()) }
+                    var day by rememberSaveable { mutableStateOf(LocalDate.now()) }
                     var editing by remember { mutableStateOf<Event?>(null) }
-                    Box(Modifier.safeDrawingPadding().padding(16.dp)) {
+                    Box(Modifier.safeDrawingPadding()) {
                         val e = editing
-                        if (e == null) Month(day, { day = it }, { editing = it })
-                        else Editor(e) { editing = null }
+                        if (e == null) CalendarScreen(events, today, day, { day = it }, { editing = it })
+                        else Editor(
+                            e, events.any { it.id == e.id }, today,
+                            save = { saved ->
+                                // Id 0 marks a duplicate that still needs its own id
+                                val new = if (saved.id != 0) saved
+                                else saved.copy(id = (events.maxOfOrNull { it.id } ?: 0) + 1)
+                                commit(new.id, new)
+                                day = new.start.toLocalDate()
+                                editing = null
+                            },
+                            delete = { commit(e.id, null); editing = null },
+                            close = { editing = null }
+                        )
                     }
                 }
             }
         }
+    }
+
+    // The app may have been left open past midnight
+    override fun onResume() {
+        super.onResume()
+        today = LocalDate.now()
     }
 
     private fun commit(id: Int, event: Event?) {
@@ -54,91 +91,5 @@ class MainActivity : ComponentActivity() {
         events = events.filter { it.id != id } + listOfNotNull(event)
         Store.save(this, events)
         event?.let { schedule(this, it) }
-    }
-
-    @Composable
-    private fun Month(day: LocalDate, pick: (LocalDate) -> Unit, edit: (Event) -> Unit) {
-        val month = YearMonth.from(day)
-        val blanks = month.atDay(1).dayOfWeek.value % 7
-        Column(Modifier.fillMaxSize()) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton({ pick(day.minusMonths(1)) }) { Text("‹") }
-                Text(day.format(format("MMMM yyyy")), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                TextButton({ pick(day.plusMonths(1)) }) { Text("›") }
-                TextButton({ pick(LocalDate.now()) }) { Text("Today") }
-            }
-            Row { "SMTWTFS".forEach { Box(Modifier.weight(1f), Alignment.Center) { Text(it.toString()) } } }
-            (0 until blanks + month.lengthOfMonth()).chunked(7).forEach { week ->
-                Row {
-                    (0 until 7).forEach { col ->
-                        val n = (week.getOrNull(col) ?: -1) - blanks + 1
-                        Box(Modifier.weight(1f).height(44.dp), Alignment.Center) {
-                            if (n > 0) {
-                                val date = month.atDay(n)
-                                val colors = MaterialTheme.colorScheme
-                                Column(
-                                    Modifier.size(42.dp)
-                                        .background(if (date == day) colors.primaryContainer else colors.surface, CircleShape)
-                                        .clickable { pick(date) },
-                                    Arrangement.Center, Alignment.CenterHorizontally
-                                ) {
-                                    Text("$n", color = if (date == LocalDate.now()) colors.primary else colors.onSurface)
-                                    if (events.any { it.isOn(date) }) Box(Modifier.size(4.dp).background(colors.primary, CircleShape))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-                val today = events.filter { it.isOn(day) }.sortedBy { it.start.toLocalTime() }
-                if (today.isEmpty()) Text("No events", Modifier.padding(8.dp))
-                today.forEach {
-                    Card(Modifier.fillMaxWidth().padding(top = 8.dp).clickable { edit(it) }) {
-                        Text("${it.start.format(format("h:mm a"))}  ${it.title}", Modifier.padding(16.dp))
-                    }
-                }
-            }
-            Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
-                TextButton({ startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }) { Text("Battery settings") }
-                Button({
-                    val id = (events.maxOfOrNull { it.id } ?: 0) + 1
-                    val start = LocalDateTime.of(day, LocalTime.now().plusHours(1).withMinute(0).withSecond(0).withNano(0))
-                    edit(Event(id, "", start, Repeat.NONE, 10, ""))
-                }) { Text("+ Event") }
-            }
-        }
-    }
-
-    @Composable
-    private fun Editor(original: Event, close: () -> Unit) {
-        var e by remember { mutableStateOf(original) }
-        BackHandler(onBack = close)
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), Arrangement.spacedBy(12.dp)) {
-            OutlinedTextField(e.title, { e = e.copy(title = it) }, Modifier.fillMaxWidth(), label = { Text("Title") })
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton({
-                    val d = e.start.toLocalDate()
-                    DatePickerDialog(this@MainActivity, { _, y, m, dd ->
-                        e = e.copy(start = LocalDateTime.of(LocalDate.of(y, m + 1, dd), e.start.toLocalTime()))
-                    }, d.year, d.monthValue - 1, d.dayOfMonth).show()
-                }) { Text(e.start.format(format("d MMM yyyy"))) }
-                OutlinedButton({
-                    TimePickerDialog(this@MainActivity, { _, h, m ->
-                        e = e.copy(start = e.start.withHour(h).withMinute(m))
-                    }, e.start.hour, e.start.minute, false).show()
-                }) { Text(e.start.format(format("h:mm a"))) }
-            }
-            Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
-                Repeat.entries.forEach { FilterChip(e.repeat == it, { e = e.copy(repeat = it) }, { Text(it.label) }) }
-            }
-            Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
-                leads.forEach { (min, label) -> FilterChip(e.lead == min, { e = e.copy(lead = min) }, { Text(label) }) }
-            }
-            OutlinedTextField(e.note, { e = e.copy(note = it) }, Modifier.fillMaxWidth(), label = { Text("Note") })
-            Button({ commit(e.id, e.copy(title = e.title.ifBlank { "Event" })); close() }, Modifier.fillMaxWidth()) { Text("Save") }
-            if (events.any { it.id == e.id }) TextButton({ commit(e.id, null); close() }) { Text("Delete") }
-            TextButton(close) { Text("Cancel") }
-        }
     }
 }
